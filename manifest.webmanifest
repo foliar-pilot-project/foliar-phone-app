@@ -11,7 +11,7 @@
   "related_applications": [
     {
       "platform": "webapp",
-      "url": "https://epptechtaskforce-dev.github.io/foliar-spray-app/manifest.webmanifest"
+      "url": "https://foliar-pilot-project.github.io/foliar-phone-app/manifest.webmanifest"
     }
   ],
   "background_color": "#0e3a29",
