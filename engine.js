@@ -318,11 +318,26 @@ function dummyHash_() {
   hashWith_('x', 'dummysaltdummysalt', PW_ITERATIONS);
 }
 
+/** True for an easy pattern: one repeated character, a run like 123456 / 654321 / abcdef, or a common word. */
+function weakPattern_(pw) {
+  const p = String(pw).toLowerCase();
+  if (/^(.)\1*$/.test(p)) return true;
+  let up = true,
+    down = true;
+  for (let i = 1; i < p.length; i++) {
+    if (p.charCodeAt(i) !== p.charCodeAt(i - 1) + 1) up = false;
+    if (p.charCodeAt(i) !== p.charCodeAt(i - 1) - 1) down = false;
+  }
+  if (up || down) return true;
+  return ['password', 'passw0rd', 'qwerty', 'qwerty123', 'welcome', 'peacock', 'newpeacock', 'letmein', 'iloveyou', 'abc123', '123abc', '1q2w3e', 'admin123'].indexOf(p) >= 0;
+}
 function checkPasswordPolicy_(pw, username, isAdminRole) {
   pw = String(pw || '');
   const min = isAdminRole ? 10 : 6;
   if (pw.length < min) fail_('Password must be at least ' + min + ' characters.', 'VALIDATION');
   if (pw.length > 100) fail_('Password is too long.', 'VALIDATION');
+  if (/^[0-9]+$/.test(pw) && pw.length < 8) fail_('A password with only numbers needs at least 8 digits. Mix letters and numbers, or use 8 or more digits.', 'VALIDATION');
+  if (weakPattern_(pw)) fail_('That password is too easy to guess (like 123456 or 111111). Choose another one.', 'VALIDATION');
   if (username && pw.toLowerCase() === String(username).toLowerCase()) fail_('Password cannot be the same as the username.', 'VALIDATION');
 }
 
@@ -330,10 +345,37 @@ function checkPasswordPolicy_(pw, username, isAdminRole) {
 function sessKey_(token) {
   return 'S_' + Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, token));
 }
-function createSession_(userId) {
+/** A short fingerprint of the stored password hash: a session carries it, so changing or resetting the password ends every other session of that account. */
+function pwFp_(pwHash) {
+  return String(pwHash || '').slice(-12);
+}
+function createSession_(userId, pwHash) {
   const token = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '');
-  CacheService.getScriptCache().put(sessKey_(token), JSON.stringify({ uid: userId }), SESSION_SECONDS);
+  CacheService.getScriptCache().put(sessKey_(token), JSON.stringify({ uid: userId, pv: pwFp_(pwHash) }), SESSION_SECONDS);
   return token;
+}
+/** Keep the session that just changed the password; every other one stops working. */
+function refreshSession_(token, userId, pwHash) {
+  CacheService.getScriptCache().put(sessKey_(token), JSON.stringify({ uid: userId, pv: pwFp_(pwHash) }), SESSION_SECONDS);
+}
+/** A wrong current password (change of password or username) counts like a failed login: too many and the account pauses for a while. Call inside the lock. */
+function noteBadPassword_(user) {
+  const fails = (user.failed_count || 0) + 1;
+  const patch = { failed_count: fails };
+  if (fails >= LOGIN_MAX_FAILS) {
+    patch.locked_until = Utilities.formatDate(new Date(Date.now() + LOGIN_LOCK_MINUTES * 60000), tz_(), "yyyy-MM-dd'T'HH:mm:ss");
+    patch.failed_count = 0;
+  }
+  dbUpdate_(SHEETS.USERS, user._row, patch);
+}
+/** An unknown username is written to the audit log at most once an hour (a flood of made-up names must not fill the log or hide real events). */
+function noteUnknownLogin_() {
+  const cache = CacheService.getScriptCache();
+  if (cache.get('LFU')) return;
+  cache.put('LFU', '1', 3600);
+  withLock_(function () {
+    audit_('(unknown)', 'LOGIN_FAIL_UNKNOWN', 'user', '', 'failed login for a username that does not exist (only the first one in an hour is logged)');
+  });
 }
 function destroySession_(token) {
   if (typeof token === 'string' && token.length === 64) CacheService.getScriptCache().remove(sessKey_(token));
@@ -350,10 +392,15 @@ function ctx_(token) {
   if (typeof token !== 'string' || token.length !== 64) fail_('Please log in.', 'NO_SESSION');
   const raw = CacheService.getScriptCache().get(sessKey_(token));
   if (!raw) fail_('Your session has expired. Please log in again.', 'SESSION_EXPIRED');
-  const c = ctxOfUser_(JSON.parse(raw).uid, token);
+  const sess = JSON.parse(raw);
+  const c = ctxOfUser_(sess.uid, token);
   if (!c) {
     destroySession_(token);
     fail_('Account is not active.', 'SESSION_EXPIRED');
+  }
+  if (sess.pv && sess.pv !== pwFp_(c.user.pw_hash)) {
+    destroySession_(token); // the password was changed or reset after this session began
+    fail_('Your password was changed. Please log in again.', 'SESSION_EXPIRED');
   }
   return c;
 }
@@ -458,16 +505,17 @@ function api_login(username, password) {
     };
     const seen = named(dbAll_(SHEETS.USERS));
     const seenGood = seen ? verifyHash_(pw, seen.pw_hash) : (dummyHash_(), false); // the slow part: done before the lock, so logins do not queue behind each other
+    if (!seen) {
+      noteUnknownLogin_(); // no lock and no log row per attempt: a flood of made-up names cannot slow the app down or fill the audit log
+      fail_(LOGIN_FAIL_MSG, 'LOGIN');
+    }
     const token = withLock_(function () {
       const user = named(dbAll_(SHEETS.USERS)); // read again under the lock: the counters must not be lost
-      if (!user) {
-        audit_(uname, 'LOGIN_FAIL', 'user', '', 'unknown username');
-        fail_('Invalid username or password.', 'LOGIN');
-      }
+      if (!user) fail_(LOGIN_FAIL_MSG, 'LOGIN');
       const now = nowIso_();
       if (user.locked_until && user.locked_until > now) {
         audit_(uname, 'LOGIN_BLOCKED', 'user', user.user_id, 'locked');
-        fail_('This account is temporarily locked after too many failed attempts. Try again later or ask the Admin to unlock it.', 'LOCKED');
+        fail_(LOGIN_FAIL_MSG, 'LOGIN'); // the same answer as for a wrong password or an unknown name: the reply must not tell an outsider which usernames exist
       }
       const good = seen && seen.pw_hash === user.pw_hash ? seenGood : verifyHash_(pw, user.pw_hash); // (the password was changed in between: check it again)
       if (!good || !user.active) {
@@ -479,11 +527,11 @@ function api_login(username, password) {
         }
         dbUpdate_(SHEETS.USERS, user._row, patch);
         audit_(uname, 'LOGIN_FAIL', 'user', user.user_id, good ? 'inactive' : 'bad password');
-        fail_('Invalid username or password.', 'LOGIN');
+        fail_(LOGIN_FAIL_MSG, 'LOGIN');
       }
       dbUpdate_(SHEETS.USERS, user._row, { failed_count: 0, locked_until: '', last_login: now });
       audit_(uname, 'LOGIN', 'user', user.user_id, '');
-      return createSession_(user.user_id);
+      return createSession_(user.user_id, user.pw_hash);
     });
     return { token: token, me: meOf_(ctx_(token)) };
   });
@@ -509,10 +557,17 @@ function api_changePassword(token, oldPw, newPw) {
       const user = dbAll_(SHEETS.USERS).filter(function (u) {
         return u.user_id === c.user.user_id;
       })[0];
-      if (!verifyHash_(String(oldPw || ''), user.pw_hash)) fail_('Current password is incorrect.', 'VALIDATION');
+      if (!verifyHash_(String(oldPw || ''), user.pw_hash)) {
+        noteBadPassword_(user); // guessing the current password with a stolen session counts like failed logins
+        audit_(user.username, 'PASSWORD_CHANGE_FAIL', 'user', user.user_id, 'wrong current password');
+        fail_('Current password is incorrect.', 'VALIDATION');
+      }
       checkPasswordPolicy_(newPw, user.username, c.isAdmin);
       if (String(newPw) === String(oldPw)) fail_('New password must be different from the current one.', 'VALIDATION');
-      dbUpdate_(SHEETS.USERS, user._row, { pw_hash: makeHash_(String(newPw)), must_change: false, updated_at: nowIso_() });
+      const newHash = makeHash_(String(newPw));
+      dbUpdate_(SHEETS.USERS, user._row, { pw_hash: newHash, must_change: false, failed_count: 0, updated_at: nowIso_() });
+      refreshSession_(token, user.user_id, newHash); // this session goes on; every other session of the account ends
+      revokeDevices_(user.user_id); // and the phones sign in again with the new password
       audit_(user.username, 'PASSWORD_CHANGE', 'user', user.user_id, '');
       return meOf_(ctx_(token));
     });
@@ -757,8 +812,7 @@ const NUMERIC_COLS = [
   'ha',
   'at'
 ];
-/** Starting password for every non-Admin account (new, seeded or reset). The user must choose their own at first login. */
-const DEFAULT_PASSWORD = '1111';
+// (no standard starting password any more: every new or reset account gets its own random one-time password, see tempPassword_)
 const BOOL_COLS = ['active', 'must_change', 'is_admin', 'sample'];
 const DATE_COLS = ['date', 'effective_from', 'effective_to', 'last_prune_date', 'prune_date', 'orig_date', 'date_from', 'date_to'];
 const TIME_COLS = ['start_time', 'end_time'];
@@ -1467,6 +1521,7 @@ const SEED_ROLES = [
   { type: 'viewer', name: 'Viewer', description: 'Sees the monitoring screens only.', tasks: ['monitor.daily'], scope: 'all' }
 ];
 
+const LOGIN_FAIL_MSG = 'Invalid username or password. (After 5 wrong tries an account pauses for 15 minutes.)';
 const LOGIN_MAX_FAILS = 5;
 const LOGIN_LOCK_MINUTES = 15;
 const SESSION_SECONDS = 21600; // 6 hours, the CacheService maximum
@@ -1933,6 +1988,7 @@ function checkData_() {
 
 /** For the OWNER, from the editor (read only): the manual spray events with the most men for their area, to find entries where the crew size or the area looks mistyped. Prints the shares and the 30 lowest ha-per-man events. */
 function checkCrewRatio() {
+  requireOwner_(); // (public functions can be called from any visitor's browser: these are editor tools)
   const ev = dbAll_(SHEETS.SPRAY_EVENTS).filter(function (e) {
     return e.status === 'Active' && e.method === 'Manual' && Number(e.men) > 0 && Number(e.total_ha) > 0;
   });
@@ -1981,6 +2037,7 @@ function checkCrewRatio() {
 
 /** For the OWNER, from the editor (read only): how many spray events carry the kg of each compound (priced compound by compound) and how many only one total kg (priced as Zinc). Prints the counts, per method and per month. */
 function checkMaterial() {
+  requireOwner_();
   const ev = dbAll_(SHEETS.SPRAY_EVENTS).filter(function (e) {
     return e.status === 'Active';
   });
@@ -3204,6 +3261,7 @@ function dayView_(date, c) {
 
 /** For the OWNER, from the editor: how long each step of the Daily results call takes on the real sheet. Run timeDayView, then read the execution log. */
 function timeDayView() {
+  requireOwner_();
   ['2025-11-14', '2026-03-10', todayStr_()].forEach(function (d) {
     const marks = [];
     let t = Date.now();
@@ -7688,6 +7746,9 @@ const SYNC_PAGE_ROWS = 1500; // rows in one snapshot answer
 const SYNC_MAX_CHANGED = 3000; // more changed rows than this in one pull: the phone takes a snapshot instead
 const SYNC_KEEP_CHANGES = 20000; // the Changes sheet keeps about this many rows
 const DEVICE_DAYS = 60; // a phone's key lasts this long after its last use
+const OPLOG_KEEP = 20000; // finished operations remembered (about 6 months of busy use)
+const DEVICE_MAX_DAYS = 90; // and never longer than this from the day it was made (a phone then asks for the password once)
+const DEVICE_MAX_PER_USER = 5; // keys of one account that can be active at once (the oldest is dropped when a sixth is made)
 const DEVICE_TOUCH_MS = 12 * 3600000; // the last-use time is written at most this often
 const OPS_QUEUEABLE = ['api_saveSprayEvent', 'api_saveDroneSheet', 'api_saveManualSheet', 'api_deleteSprayEvent', 'api_savePluck', 'api_voidRecord', 'api_editRecord', 'api_moveFoliarStamp'];
 const OPS_FINAL_CODES = ['VALIDATION', 'FORBIDDEN', 'ERROR', 'LOCKED', 'NOT_FOUND']; // an operation the server REFUSED for good is remembered as done; a busy or unexpected answer is not (the phone tries again)
@@ -7767,7 +7828,10 @@ function syncRow_(c, scope, look, table, o) {
       break;
     case SHEETS.USERS:
       o = Object.assign({}, o, { pw_hash: '', failed_count: '', locked_until: '', last_login: '' }); // the staff list (names) is shown on screens; nothing to log in with
-      if (o.user_id !== c.user.user_id) o.must_change = false;
+      if (o.user_id !== c.user.user_id) {
+        o.must_change = false;
+        if (!hasTask_(c, 'users.manage')) o = Object.assign({}, o, { default_username: '', prev_usernames: '', created_by: '' }); // (only the Admin needs the history of somebody else's names)
+      }
       break;
     case SHEETS.PARAMS:
       if (!scope.estate && look.privateKeys[o.key]) return null;
@@ -7893,7 +7957,7 @@ function api_syncPull(auth, since, epochSeen, scopeSeen) {
       }
       const look = syncLook_(scope);
       Object.keys(keys).forEach(function (t) {
-        const byKey = {};
+        const byKey = Object.create(null); // (a key like __proto__ must not find a built-in)
         dbAll_(t).forEach(function (o) {
           byKey[String(o[SCHEMA[t][0]])] = o;
         });
@@ -7920,7 +7984,7 @@ function api_syncRows(auth, keys) {
       keys = keys && typeof keys === 'object' ? keys : {};
       Object.keys(keys).forEach(function (t) {
         if (SYNC_TABLES.indexOf(t) < 0 || !Array.isArray(keys[t])) return;
-        const byKey = {};
+        const byKey = Object.create(null); // (a key like __proto__ must not find a built-in)
         dbAll_(t).forEach(function (o) {
           byKey[String(o[SCHEMA[t][0]])] = o;
         });
@@ -7957,6 +8021,7 @@ function deviceUserId_(key) {
     return r.key_hash === hash && !r.revoked;
   })[0];
   if (!row || row.expires < nowIso_()) return '';
+  if (row.created_at && row.created_at < isoIn_(-DEVICE_MAX_DAYS * 86400000)) return ''; // too old whatever its use
   cache.put(ck, row.user_id, 300);
   if (!row.last_used || row.last_used < isoIn_(-DEVICE_TOUCH_MS))
     dbUpdate_(SHEETS.DEVICES, row._row, { last_used: nowIso_(), expires: isoIn_(DEVICE_DAYS * 86400000) });
@@ -7969,6 +8034,17 @@ function api_deviceKey(token, label) {
     const key = 'dk_' + (Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '')).slice(0, 61);
     const id = newId_('DEV');
     withLock_(function () {
+      const mine = dbAll_(SHEETS.DEVICES)
+        .filter(function (r) {
+          return r.user_id === c.user.user_id && !r.revoked;
+        })
+        .sort(function (a, b) {
+          return a.created_at < b.created_at ? -1 : 1;
+        });
+      mine.slice(0, Math.max(0, mine.length - (DEVICE_MAX_PER_USER - 1))).forEach(function (r) {
+        dbUpdate_(SHEETS.DEVICES, r._row, { revoked: nowIso_() }); // the oldest keys make room: an account cannot pile up keys
+        CacheService.getScriptCache().remove('DV_' + r.key_hash);
+      });
       dbAppend_(SHEETS.DEVICES, [
         {
           device_id: id,
@@ -8006,6 +8082,43 @@ function api_revokeDevice(auth) {
     });
   });
 }
+/** Admin: the phones signed in for an account (who, which phone, when last used). Never the key. */
+function api_listDevices(token, userId) {
+  return wrap_(function () {
+    authz_(token, ['users.manage']);
+    const users = {};
+    dbAll_(SHEETS.USERS).forEach(function (u) {
+      users[u.user_id] = u;
+    });
+    const now = nowIso_(),
+      oldest = isoIn_(-DEVICE_MAX_DAYS * 86400000);
+    return dbAll_(SHEETS.DEVICES)
+      .filter(function (r) {
+        return !r.revoked && r.expires >= now && (!r.created_at || r.created_at >= oldest) && (!userId || r.user_id === String(userId));
+      })
+      .map(function (r) {
+        const u = users[r.user_id] || {};
+        return { device_id: r.device_id, user_id: r.user_id, username: u.username || '', display_name: u.display_name || '', label: r.label || '', created_at: r.created_at, last_used: r.last_used };
+      });
+  });
+}
+/** Admin: cut one phone off (lost or stolen). Its key stops working at once; the person logs in again on another phone or the same one. */
+function api_revokeDeviceById(token, deviceId) {
+  return wrap_(function () {
+    const c = authz_(token, ['users.manage']);
+    if (!/^DEV-[A-Za-z0-9_-]{4,64}$/.test(String(deviceId || ''))) fail_('Unknown phone.', 'VALIDATION');
+    return withLock_(function () {
+      const r = dbAll_(SHEETS.DEVICES).filter(function (x) {
+        return x.device_id === String(deviceId) && !x.revoked;
+      })[0];
+      if (!r) fail_('That phone is not signed in any more.', 'VALIDATION');
+      dbUpdate_(SHEETS.DEVICES, r._row, { revoked: nowIso_() });
+      CacheService.getScriptCache().remove('DV_' + r.key_hash);
+      audit_(c.user.username, 'DEVICE_REVOKE_ADMIN', 'device', r.device_id, { user_id: r.user_id });
+      return { revoked: 1 };
+    });
+  });
+}
 /** Every phone of an account stops syncing (the account was disabled, or its password was reset). Call inside the lock. */
 function revokeDevices_(userId) {
   dbAll_(SHEETS.DEVICES)
@@ -8034,26 +8147,24 @@ function api_submitOp(auth, opId, fn, args) {
           return r.op_id === id;
         })[0];
       };
-      const before = done();
-      if (before) {
-        if (before.user_id !== c.user.user_id) fail_('Unknown action.', 'VALIDATION'); // an id that somebody else used is not an answer for this person
-        return JSON.parse(before.result);
-      }
-      let env = globalThis[name].apply(null, [auth].concat(Array.isArray(args) ? args : []));
-      if (env && (env.ok || OPS_FINAL_CODES.indexOf(env.code) >= 0))
-        withLock_(function () {
-          // the same operation can arrive twice at the same moment (a double tap, the page and the service worker): the FIRST answer is the answer of both, so the second sender is never told "rejected"
-          const first = done();
-          if (first) {
-            if (first.user_id === c.user.user_id) env = JSON.parse(first.result);
-            return;
-          }
+      // checked AND run under the lock (the operation's own locks are nested inside it): the same operation arriving twice at the same moment (a double tap, the page and the service worker) runs once, and both senders get the FIRST answer
+      return withLock_(function () {
+        const before = done();
+        if (before) {
+          if (before.user_id !== c.user.user_id) fail_('Unknown action.', 'VALIDATION'); // an id that somebody else used is not an answer for this person
+          return JSON.parse(before.result);
+        }
+        const env = globalThis[name].apply(null, [auth].concat(Array.isArray(args) ? args : []));
+        if (env && (env.ok || OPS_FINAL_CODES.indexOf(env.code) >= 0)) {
+          const first = done(); // (belt and braces: a copy logged while this one ran is the answer of both)
+          if (first) return first.user_id === c.user.user_id ? JSON.parse(first.result) : env;
           dbAppend_(SHEETS.OPLOG, [{ op_id: id, fn: name, user_id: c.user.user_id, result: JSON.stringify(env), at: nowIso_() }]);
           const sh = sheet_(SHEETS.OPLOG),
             n = sh.getLastRow();
-          if (n > 6000) sh.deleteRows(2, n - 4001);
-        });
-      return env;
+          if (n > OPLOG_KEEP + 2000) sh.deleteRows(2, n - OPLOG_KEEP - 1); // (old ids are kept for long: a phone that stays offline for weeks must not replay an old one)
+        }
+        return env;
+      });
     });
   });
 }
@@ -9450,10 +9561,10 @@ function activeAdminCount_(users, roles, excludeUserId) {
     return r && r.active && r.is_admin;
   }).length;
 }
-/** Non-Admin accounts start with the standard password (DEFAULT_PASSWORD) and must change it at first login. Admin accounts get a random one: an Admin can do everything, so a guessable starting password is not acceptable. */
+/** Every new or reset account gets its own random one-time password (shown once to the Admin) and must change it at first login. Admin accounts get a random one: an Admin can do everything, so a guessable starting password is not acceptable. */
 /** Usernames. A person may change their own; entries keep the username of the day they were made, so every earlier username stays on the account (prev_usernames, comma
  *  separated) and nobody else may take it. default_username is the first username the account ever had (empty = never changed): the Admin can put it back. */
-const USERNAME_RE = /^[a-z0-9._-]{3,30}$/;
+const USERNAME_RE = /^(?!(?:__proto__|constructor|prototype|tostring|valueof|hasownproperty)$)[a-z0-9._-]{3,30}$/;
 function userPrevNames_(u) {
   return String(u.prev_usernames || '')
     .split(',')
@@ -9491,7 +9602,18 @@ function renameUser_(user, to) {
 }
 
 function tempPassword_(isAdminRole) {
-  return isAdminRole ? randomString_(12) : DEFAULT_PASSWORD;
+  if (isAdminRole) return randomString_(12);
+  // easy to read out and type for field staff: 8 characters, no look-alikes (0/O, 1/I), no symbols. It is one-time and the login lock stops guessing.
+  const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // 31 characters
+  let out = '';
+  while (out.length < 8) {
+    const hex = Utilities.getUuid().replace(/-/g, '');
+    for (let i = 0; i + 1 < hex.length && out.length < 8; i += 2) {
+      const v = parseInt(hex.substr(i, 2), 16);
+      if (v < 248) out += alphabet[v % 31]; // 248 = 8 x 31, so every character is equally likely
+    }
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- tasks & roles
@@ -9918,6 +10040,7 @@ function api_changeUsername(token, newName, password) {
         })[0];
       if (!verifyHash_(String(password || ''), user.pw_hash)) {
         audit_(user.username, 'USERNAME_CHANGE_FAIL', 'user', user.user_id, 'wrong password');
+        noteBadPassword_(user); // counts like a failed login: too many and the account pauses
         fail_('Your password is not correct.', 'VALIDATION');
       }
       if (uname === user.username) fail_('That is already your username.', 'VALIDATION');
@@ -10212,6 +10335,7 @@ function cleanText_(v, max, label, required) {
     .replace(/[\u0000-\u001F\u007F]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+  if (/^([=+@]|-[A-Za-z(])/.test(s)) s = ' ' + s; // never starts like a spreadsheet formula (= + @ -x)
   if (required && !s) fail_((label || 'Value') + ' is required.', 'VALIDATION');
   if (s.length > (max || 200)) fail_((label || 'Value') + ' is too long (max ' + (max || 200) + ').', 'VALIDATION');
   return s;

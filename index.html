@@ -5,6 +5,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0e3a29">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://script.google.com https://script.googleusercontent.com; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Foliar Spray">
@@ -11471,6 +11473,10 @@ function transport(name, args, ok, fail) {
     fail(new Error('The server address is not set (config.js).'));
     return;
   }
+  if (!/^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(url)) {
+    fail(new Error('The server address is not a Google Apps Script address. The app will not send anything to it.')); // (a changed config.js can never send data to somebody else's server)
+    return;
+  }
   fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -12433,6 +12439,7 @@ function renderShell() {
                 })
                 .catch(function () {})
                 .then(function () {
+                  if (typeof Offline !== 'undefined' && Offline.dropSensitive) Offline.dropSensitive();
                   showLogin('You have been logged out.');
                 });
             }
@@ -12489,6 +12496,10 @@ function boot() {
   if (!sess || !sess.token || !sess.me) {
     showLogin();
     return;
+  }
+  if (typeof Lock !== 'undefined') {
+    Lock.start();
+    if (Lock.check()) return; // a long time without use: the password again (the data and the waiting entries stay)
   }
   S.token = sess.token;
   S.me = sess.me;
@@ -13072,10 +13083,68 @@ const Local = {
 };
 function saveSession() {
   if (S.token && S.me && !S.me.must_change) {
-    Local.set('fsx:session', { token: S.token, me: S.me, saved: new Date().toISOString() });
+    const prev = Local.get('fsx:session', null);
+    const now = new Date().toISOString();
+    Local.set('fsx:session', { token: S.token, me: S.me, saved: now, since: prev && prev.token === S.token && prev.since ? prev.since : now });
+    if (typeof Lock !== 'undefined') {
+      Lock.last = 0;
+      Lock.stamp();
+    }
     if (typeof OfflineAuth !== 'undefined') OfflineAuth.keep(S.token, S.me);
   }
 }
+
+/** The app locks (asks for the password again) after a long time without use, so a phone left or lost keeps nothing open. The data and the waiting entries stay on the phone. A busy day is never interrupted: only time without touching the app counts. */
+const Lock = {
+  IDLE_MS: 8 * 3600000, // 8 hours without use (a working day)
+  MAX_MS: 30 * 86400000, // a login never lasts longer than 30 days
+  last: 0,
+  stamp: function () {
+    const n = Date.now();
+    if (n - this.last < 30000) return; // written at most every 30 seconds
+    this.last = n;
+    Local.set('fsx:active', n);
+  },
+  /** '' = carry on, otherwise the message for the login screen. */
+  why: function (sess, now) {
+    if (!sess) return '';
+    const lastUse = Number(Local.get('fsx:active', 0)) || Date.parse(sess.saved || '') || 0;
+    if (lastUse && now - lastUse > this.IDLE_MS) return 'The app locked itself after a long time without use. Please log in again. Nothing was lost.';
+    const since = Date.parse(sess.since || sess.saved || '') || 0;
+    if (since && now - since > this.MAX_MS) return 'For safety please log in again (it has been over 30 days). Nothing was lost.';
+    return '';
+  },
+  /** true when it locked the app. */
+  check: function () {
+    const msg = this.why(Local.get('fsx:session', null), Date.now());
+    if (!msg) return false;
+    Local.del('fsx:session');
+    S.token = '';
+    S.me = null;
+    if (typeof Offline !== 'undefined' && Offline.dropSensitive) Offline.dropSensitive();
+    showLogin(msg);
+    return true;
+  },
+  _on: false,
+  start: function () {
+    const self = this;
+    if (self._on) return;
+    self._on = true;
+    ['pointerdown', 'keydown', 'touchstart'].forEach(function (ev) {
+      document.addEventListener(
+        ev,
+        function () {
+          if (S.token) self.stamp();
+        },
+        true
+      );
+    });
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden || !S.token) return;
+      if (!self.check()) self.stamp();
+    });
+  }
+};
 
 const Draft = {
   all: function (type) {
@@ -13827,6 +13896,27 @@ const Offline = {
       });
     });
   },
+  /** At logout or lock: the saved admin screens (users, roles, rates, audit) are removed from the phone. The work screens, the copy of the data and the waiting entries stay, so the next login is quick. */
+  SENSITIVE: ['api_listUsers', 'api_listRoles', 'api_listParams', 'api_paramHistory', 'api_listAudit', 'api_listTasks', 'api_listRoleTypes'],
+  dropSensitive: function () {
+    const self = this,
+      idx = self.index();
+    Object.keys(idx).forEach(function (k) {
+      const name = k.split('|')[1];
+      if (self.SENSITIVE.indexOf(name) < 0) return;
+      delete idx[k];
+      Local.del('fsx:c:' + k);
+      self._open().then(function (db) {
+        if (db)
+          try {
+            db.transaction('cache', 'readwrite').objectStore('cache').delete(k);
+          } catch (e) {
+            /* ignore */
+          }
+      });
+    });
+    self._saveIdx();
+  },
   /** Keep the newest MAX_KEYS saved answers (old dates pile up otherwise). */
   _prune: function () {
     const self = this,
@@ -14003,7 +14093,7 @@ const Offline = {
 
 /* ----- Login without signal */
 const OfflineAuth = {
-  ITER: 100000,
+  ITER: 300000, // (an account saved earlier keeps its own count in 'iter' and is saved again with this one at the next login with signal)
   MAX_DAYS: 30, // a password checked on the phone is trusted for this long after the last time the SERVER checked it (a login with signal); then a login with signal is needed again
   /** The people who can log in on this phone without signal, newest first: [{username, display, days}] (days = since the server last checked their password). */
   known: function () {
@@ -21585,6 +21675,8 @@ VIEWS['users.manage'] = function (root) {
                     )
                   : null,
                 u.renamed ? ' ' : null,
+                h('button', { class: 'btn small', onclick: function () { phones(u); } }, 'Phones'),
+                ' ',
                 h('button', { class: 'btn small danger', onclick: function () { askDelete(u); } }, 'Delete'),
                 ' ',
                 u.locked
@@ -21616,6 +21708,65 @@ VIEWS['users.manage'] = function (root) {
         }
       )
     );
+  }
+
+  /** The phones signed in for this person: remove one that was lost or stolen (it stops syncing at once). */
+  function phones(u) {
+    const body = h('div', { class: 'stack' }, h('div', { class: 'muted' }, 'Loading...'));
+    modal('Phones of ' + u.display_name, body, [
+      {
+        label: 'Close',
+        kind: 'primary',
+        onclick: function (m) {
+          m.close();
+        }
+      }
+    ]);
+    function load() {
+      api('api_listDevices', u.user_id)
+        .then(function (list) {
+          clear(body);
+          if (!list.length) {
+            add(body, h('div', null, 'No phone is signed in for this person.'));
+            return;
+          }
+          list.forEach(function (d) {
+            add(
+              body,
+              h(
+                'div',
+                { class: 'row', style: 'display:flex;gap:8px;align-items:center;justify-content:space-between' },
+                h('div', null, h('strong', null, d.label || 'Phone'), h('div', { class: 'muted' }, 'last used ' + String(d.last_used || '').replace('T', ' ').slice(0, 16))),
+                h(
+                  'button',
+                  {
+                    class: 'btn small danger',
+                    onclick: function (ev) {
+                      const b = ev.currentTarget;
+                      b.disabled = true;
+                      api('api_revokeDeviceById', d.device_id)
+                        .then(function () {
+                          toast('Phone removed');
+                          load();
+                        })
+                        .catch(function (e) {
+                          b.disabled = false;
+                          toast(e.message, true);
+                        });
+                    }
+                  },
+                  'Remove'
+                )
+              )
+            );
+          });
+        })
+        .catch(function (e) {
+          clear(body);
+          add(body, h('div', null, e.message));
+        });
+    }
+    load();
   }
 
   function showTemp(name, username, pw) {
@@ -22020,7 +22171,7 @@ VIEWS['users.manage'] = function (root) {
           u.display_name +
           ' (' +
           u.username +
-          ') back to the standard starting password (1111)? Their current password stops working immediately and they must choose a new one at their next login.'
+          ') to a new one-time password? Their current password stops working immediately. You will see the new password once; they must choose their own at their next login.'
       ),
       [
         {
