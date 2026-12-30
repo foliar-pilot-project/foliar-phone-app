@@ -13087,6 +13087,7 @@ function saveSession() {
     const now = new Date().toISOString();
     Local.set('fsx:session', { token: S.token, me: S.me, saved: now, since: prev && prev.token === S.token && prev.since ? prev.since : now });
     if (typeof Lock !== 'undefined') {
+      Lock.start(); // (also after a fresh login: the watch for idle time must run whenever somebody is logged in, not only when the app was opened with a saved login)
       Lock.last = 0;
       Lock.stamp();
     }
