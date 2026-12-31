@@ -4163,6 +4163,212 @@ function api_saveFields(token, divisionId, rows) {
   });
 }
 
+// ---- FieldRelease.gs
+/** RELEASING DRONE FIELDS TO THE MANUAL CREW (task foliar.release).
+ *
+ *  Now and then the drone cannot spray (heavy rain, a technical fault) and the manual crew sprays the drone area as well. The field officer's drone bar of a field is locked: only the pilot records
+ *  drone spraying. So the pilot (or the SD, or the Admin) RELEASES fields: from a date to a date (tomorrow only, by default). For the released days the field officer of that division may record the
+ *  DRONE part of those fields with the manual crew (see MANUAL_CREW_FLAG in SprayEvents.gs). The lock comes back by itself when the period ends; nothing has to be undone.
+ *
+ *  A release is one row per field and period in the lazy sheet FieldRelease (server only: a phone asks api_releasedFor and keeps the answer, like the manual plan; an entry made offline is checked
+ *  again when it reaches the server, by the day it is dated). */
+
+/** The longest period one release may cover (days). A release is for an emergency, not a standing arrangement. */
+const RELEASE_MAX_DAYS = 14;
+
+/** The active releases that cover `date`: {field_id: row}. */
+function releasedOn_(date) {
+  const out = {};
+  dbAll_(SHEETS.FIELD_RELEASE).forEach(function (r) {
+    if (r.status === 'Active' && r.date_from <= date && date <= r.date_to) out[r.field_id] = r;
+  });
+  return out;
+}
+
+/** Refuse unless every one of these fields is released on `date`. Called when a manual crew entry of a drone part is saved. */
+function releaseCheck_(date, fieldIds, idx) {
+  if (!fieldIds.length) return;
+  const open = releasedOn_(date);
+  const closed = fieldIds.filter(function (id) {
+    return !open[id];
+  });
+  if (closed.length)
+    fail_(
+      'The drone part of ' +
+        closed
+          .map(function (id) {
+            return idx[id] ? fieldLabel_(idx[id]) : id;
+          })
+          .join(', ') +
+        ' is not released to the manual crew for ' +
+        date +
+        '. Ask the drone pilot or the SD to release it.',
+      'VALIDATION'
+    );
+}
+
+function releaseLabel_(f) {
+  return { field_id: f.field_id, abbr: divAbbr_(f.division), code: f.code, label: fieldLabel_(f), division: f.division, division_seq: f.division_seq || 0, seq: f.seq || 0 };
+}
+
+/** The Release fields screen: tomorrow's drone plan (the fields the SD planned, or the default calendar), every other field with a drone part, and the releases that are in force or coming. */
+function api_releaseScreen(token) {
+  return wrap_(function () {
+    authz_(token, ['foliar.release']);
+    const today = todayStr_(),
+      tomorrow = addDays_(today, 1),
+      idx = fieldIndex_();
+    const withDrone = Object.keys(idx)
+      .map(function (k) {
+        return idx[k];
+      })
+      .filter(function (f) {
+        return f.active && fieldComplete_(f) && partHa_(f, 'Drone') >= MIN_LINE_HA;
+      })
+      .sort(function (a, b) {
+        return a.division_seq === b.division_seq ? a.seq - b.seq : a.division_seq - b.division_seq;
+      });
+    const planned = {},
+      plan = [];
+    dbAll_(SHEETS.STAMPS).forEach(function (s) {
+      if (s.status !== 'Active' || s.date !== tomorrow || s.part !== 'Drone' || !idx[s.field_id]) return;
+      const x = planned[s.field_id] || (planned[s.field_id] = Object.assign(releaseLabel_(idx[s.field_id]), { ha: 0, halves: {}, sd: false }));
+      x.ha = round_(x.ha + (Number(s.ha) || 0), 3);
+      x.halves[s.half] = true;
+      if (/^SD:/.test(String(s.template_id))) x.sd = true;
+    });
+    Object.keys(planned).forEach(function (k) {
+      const x = planned[k];
+      plan.push({ field_id: x.field_id, abbr: x.abbr, code: x.code, label: x.label, division: x.division, ha: x.ha, sd: x.sd, am: !!x.halves.AM, pm: !!x.halves.PM });
+    });
+    plan.sort(function (a, b) {
+      return idx[a.field_id].division_seq - idx[b.field_id].division_seq || idx[a.field_id].seq - idx[b.field_id].seq;
+    });
+    const releases = dbAll_(SHEETS.FIELD_RELEASE)
+      .filter(function (r) {
+        return r.status === 'Active' && r.date_to >= today && idx[r.field_id];
+      })
+      .map(function (r) {
+        const f = idx[r.field_id];
+        return {
+          release_id: r.release_id,
+          field_id: r.field_id,
+          abbr: divAbbr_(f.division),
+          code: f.code,
+          division: f.division,
+          from: r.date_from,
+          to: r.date_to,
+          released_by: r.released_by,
+          now: r.date_from <= today && today <= r.date_to
+        };
+      })
+      .sort(function (a, b) {
+        return a.from < b.from ? -1 : a.from > b.from ? 1 : 0;
+      });
+    return {
+      today: today,
+      tomorrow: tomorrow,
+      max_days: RELEASE_MAX_DAYS,
+      plan: plan,
+      plan_is_sd: plan.some(function (x) {
+        return x.sd;
+      }),
+      fields: withDrone.map(function (f) {
+        const l = releaseLabel_(f);
+        return { field_id: l.field_id, abbr: l.abbr, code: l.code, label: l.label, division: l.division, drone_ha: round_(partHa_(f, 'Drone'), 3) };
+      }),
+      releases: releases
+    };
+  });
+}
+
+/** Release fields: p = {field_ids, from (default tomorrow), to (default from), note}. */
+function api_saveRelease(token, p) {
+  return wrap_(function () {
+    const c = authz_(token, ['foliar.release']);
+    p = p || {};
+    const today = todayStr_(),
+      from = String(p.from || addDays_(today, 1)),
+      to = String(p.to || from);
+    if (!isDate_(from) || !isDate_(to)) fail_('Choose the first and the last day of the release.', 'VALIDATION');
+    if (from < today) fail_('A release cannot start in the past.', 'VALIDATION');
+    if (to < from) fail_('The last day cannot be before the first day.', 'VALIDATION');
+    if (daysBetween_(from, to) + 1 > RELEASE_MAX_DAYS) fail_('A release can cover at most ' + RELEASE_MAX_DAYS + ' days.', 'VALIDATION');
+    const ids = (Array.isArray(p.field_ids) ? p.field_ids : []).map(String).filter(function (v, i, a) {
+      return v && a.indexOf(v) === i;
+    });
+    if (!ids.length) fail_('Choose the fields to release.', 'VALIDATION');
+    if (ids.length > 300) fail_('Too many fields.', 'VALIDATION');
+    const idx = fieldIndex_();
+    ids.forEach(function (id) {
+      const f = idx[id];
+      if (!f || !f.active || !(partHa_(f, 'Drone') >= MIN_LINE_HA)) fail_('A chosen field has no drone part to release.', 'VALIDATION');
+    });
+    const note = String(p.note || '').slice(0, 120);
+    return withLock_(function () {
+      const have = dbAll_(SHEETS.FIELD_RELEASE).filter(function (r) {
+        return r.status === 'Active';
+      });
+      const now = nowIso_(),
+        rows = [];
+      ids.forEach(function (id) {
+        if (
+          have.some(function (r) {
+            return r.field_id === id && r.date_from === from && r.date_to === to;
+          })
+        )
+          return; // the same release again: nothing to add
+        rows.push({ release_id: newId_('REL'), field_id: id, date_from: from, date_to: to, status: 'Active', released_by: c.user.username, released_at: now, note: note });
+      });
+      dbAppend_(SHEETS.FIELD_RELEASE, rows);
+      audit_(c.user.username, 'FIELD_RELEASE', 'field_release', '', { from: from, to: to, fields: ids.length, added: rows.length });
+      return { saved: rows.length, fields: ids.length, from: from, to: to };
+    });
+  });
+}
+
+/** Take releases back: p = {release_ids}. The entries already made stay; no new entry can be made for the field on those days. */
+function api_cancelRelease(token, p) {
+  return wrap_(function () {
+    const c = authz_(token, ['foliar.release']);
+    const ids = (p && Array.isArray(p.release_ids) ? p.release_ids : []).map(String);
+    if (!ids.length) fail_('Choose the release to take back.', 'VALIDATION');
+    return withLock_(function () {
+      const rows = dbAll_(SHEETS.FIELD_RELEASE).filter(function (r) {
+        return r.status === 'Active' && ids.indexOf(r.release_id) >= 0;
+      });
+      const now = nowIso_();
+      dbUpdateMany_(
+        SHEETS.FIELD_RELEASE,
+        rows.map(function (r) {
+          return { row: r._row, patch: { status: 'Cancelled', note: String(r.note || '') + (r.note ? ' | ' : '') + 'taken back by ' + c.user.username + ' ' + now.slice(0, 10) } };
+        })
+      );
+      audit_(c.user.username, 'FIELD_RELEASE_CANCEL', 'field_release', '', { releases: rows.length });
+      return { cancelled: rows.length };
+    });
+  });
+}
+
+/** What the field officer's phone asks: the drone fields of the officer's own divisions that are released on `date`, each with its drone part. */
+function api_releasedFor(token, date) {
+  return wrap_(function () {
+    const c = authz_(token, ['foliar.manual']);
+    date = String(date || todayStr_());
+    if (!isDate_(date)) fail_('Choose a date.', 'VALIDATION');
+    const idx = fieldIndex_(),
+      open = releasedOn_(date);
+    const out = Object.keys(open)
+      .filter(function (id) {
+        return idx[id] && idx[id].active && inScope_(c, idx[id]) && partHa_(idx[id], 'Drone') >= MIN_LINE_HA;
+      })
+      .map(function (id) {
+        return { field_id: id, from: open[id].date_from, to: open[id].date_to, released_by: open[id].released_by };
+      });
+    return { date: date, fields: out };
+  });
+}
+
 // ---- FoliarPlan.gs
 /** The FOLIAR PLAN: what is mixed for ONE hectare.
  *
@@ -7738,9 +7944,10 @@ const SYNC_TABLES = [
   SHEETS.TEMPLATE,
   SHEETS.STAMPS,
   SHEETS.MANUAL_PLAN, // the SD's manual plan: the phone needs it to limit a manual entry to the planned fields
-  SHEETS.PLUCK_PLAN // the SD's plucking plan: the AFOs' Tomorrow's plan page
+  SHEETS.PLUCK_PLAN, // the SD's plucking plan: the AFOs' Tomorrow's plan page
+  SHEETS.FIELD_RELEASE // which drone fields are released: the release screen and the field officer's drone list run on the phone
 ];
-const SYNC_FORMAT = 1; // changes when the way a copy is made changes: every phone then takes everything again
+const SYNC_FORMAT = 2; // changes when the way a copy is made changes: every phone then takes everything again
 const SYNC_OVERLAP_MS = 60000; // a pull also reads the last minute again (a slow request may write a little after a faster one): rows are replaced by key, so this is harmless
 const SYNC_PAGE_ROWS = 1500; // rows in one snapshot answer
 const SYNC_MAX_CHANGED = 3000; // more changed rows than this in one pull: the phone takes a snapshot instead
@@ -7818,6 +8025,9 @@ function syncRow_(c, scope, look, table, o) {
       if (!scope.all && !scope.fields[o.field_id]) return null;
       break;
     case SHEETS.LEAF:
+      if (!scope.all && !scope.fields[o.field_id]) return null;
+      break;
+    case SHEETS.FIELD_RELEASE:
       if (!scope.all && !scope.fields[o.field_id]) return null;
       break;
     case SHEETS.SPRAY_EVENTS:
@@ -10656,7 +10866,19 @@ var __ENG_READS = [
   'api_dayRecords',
   'api_listRecords',
   'api_sprayDay',
-  'api_todayPlan'
+  'api_todayPlan',
+  'api_setupStatus',
+  'api_kpis',
+  'api_opMonitor',
+  'api_opToday',
+  'api_tomorrowView',
+  'api_tomorrowAuto',
+  'api_tomorrowTable',
+  'api_dayView',
+  'api_divisionDay',
+  'api_manualPlanToday',
+  'api_releasedFor',
+  'api_releaseScreen'
 ];
 var __ENG_WRITES = ['api_saveSprayEvent', 'api_deleteSprayEvent', 'api_savePluck', 'api_voidRecord', 'api_editRecord', 'api_moveFoliarStamp'];
 var __ENG = { uid: '', touched: null, adding: false };
@@ -10889,6 +11111,11 @@ function __makeEngine(IO) {
     if (!E.ready) throw new Error('LOCAL_NOT_READY');
     if (!E.allowed(fn)) throw new Error('LOCAL_UNSUPPORTED: ' + fn);
     var isWrite = __ENG_WRITES.indexOf(fn) >= 0;
+    if (fn === 'api_releaseScreen') {
+      // the release screen lists the drone fields of the whole estate: only an account whose copy holds them all (Admin, SD, drone pilot) can answer it; a field officer's phone asks the server
+      var rc = ctxOfUser_(__ENG.uid, '');
+      if (!rc || !(rc.isAdmin || rc.role.field_scope === 'all' || rc.role.field_scope === 'drone')) throw new Error('LOCAL_NEEDS_SERVER: ' + fn);
+    }
     if (isWrite && !opId) throw new Error('LOCAL_NEEDS_OPERATION_ID');
     var versions = {};
     SYNC_TABLES.forEach(function (n) {
