@@ -11491,6 +11491,7 @@ function transport(name, args, ok, fail) {
 }
 /** A call from a screen: the phone's own copy answers it when it can (at once, with or without signal); otherwise the server does (or, without signal, the saved windows). */
 function callServer(name, args) {
+  if (typeof Offline !== 'undefined' && !Offline.isRead(name) && !/^api_(login|logout)$/.test(name)) Offline.noteWrite(); // a change from this phone: saved windows older than this are not shown first
   Net.n++;
   const done = function () {
     Net.n--;
@@ -11517,7 +11518,8 @@ function callLocal(name, args) {
 }
 function callRemote(name, args) {
   const readable = typeof Offline !== 'undefined' && Offline.canCache(name, args),
-    ck = readable ? Offline.key(name, args.slice(1)) : '';
+    ck = readable ? Offline.key(name, args.slice(1)) : '',
+    started = new Date().toISOString();
   return new Promise(function (resolve, reject) {
     function netFail(msg) {
       const e = new Error(msg);
@@ -11545,6 +11547,7 @@ function callRemote(name, args) {
       fallback();
       return;
     }
+    function live() {
     let finished = false;
     const timer = setTimeout(
       function () {
@@ -11560,7 +11563,7 @@ function callRemote(name, args) {
       clearTimeout(timer);
       if (typeof Sync !== 'undefined') Sync.noteOnline(true);
       if (r && r.ok) {
-        if (readable) Offline.write(ck, r.data);
+        if (readable) Offline.write(ck, r.data, Offline.lastWrite() > started ? started : undefined);
         return resolve(r.data);
       }
       const err = new Error((r && r.error) || 'Request failed');
@@ -11576,6 +11579,18 @@ function callRemote(name, args) {
       fallback();
     }
     transport(name, args, onOk, onFail);
+    }
+    if (readable && Offline.canQuick(name, ck)) {
+      // the numbers of a monitor or plan view come from the server (3-5 s): show what this phone saved at once, ask the server in the background and redraw quietly if it differs
+      Offline.read(ck).then(function (rec) {
+        if (rec && rec.data !== undefined) {
+          Offline.revalidate(name, args, ck, rec.data);
+          resolve(rec.data);
+        } else live();
+      });
+      return;
+    }
+    live();
   });
 }
 function api(name) {
@@ -13775,6 +13790,7 @@ const Offline = {
     'api_kpis',
     'api_listRecords',
     'api_tomorrowView',
+    'api_opMonitor',
     'api_getEstate',
     'api_listUsers',
     'api_listRoles',
@@ -13783,6 +13799,57 @@ const Offline = {
     'api_paramHistory',
     'api_listAudit'
   ],
+  /** Windows that show what the phone saved AT ONCE and refresh quietly when the server has answered (the server takes 3-5 s). The numbers come from the server (monitors, day figures, set-up status), the phone's own copy cannot make them. */
+  QUICK: ['api_setupStatus', 'api_kpis', 'api_opMonitor', 'api_fieldBreakdown', 'api_dayView', 'api_divisionDay'], // (NOT the plan windows - tomorrow's plan, the released fields: people act on those, so they always wait for the server)
+  /** A saved window is shown first only when nothing was changed from this phone after it was saved (otherwise the person's own change would flash away for a few seconds). */
+  noteWrite: function () {
+    this._lw = new Date().toISOString();
+    Local.set('fsx:lw', this._lw);
+  },
+  lastWrite: function () {
+    if (this._lw === undefined) this._lw = Local.get('fsx:lw', '') || '';
+    return this._lw;
+  },
+  isRead: function (name) {
+    return this.READS.indexOf(name) >= 0 || (typeof Phone !== 'undefined' && Phone.READS.indexOf(name) >= 0) || name === 'api_me';
+  },
+  canQuick: function (name, ck) {
+    const at = this.index()[ck];
+    return this.QUICK.indexOf(name) >= 0 && !!at && at > this.lastWrite();
+  },
+  _inflight: {},
+  _doneAt: {},
+  /** Ask the server in the background; save the answer; when it differs from what was shown, the open window redraws itself quietly (S.refresh: out of sight, swapped in one step, never over typing). */
+  revalidate: function (name, args, ck, shown) {
+    const self = this;
+    if (self._inflight[ck] || Date.now() - (self._doneAt[ck] || 0) < 15000) return;
+    self._inflight[ck] = true;
+    const started = new Date().toISOString();
+    function end() {
+      delete self._inflight[ck];
+      self._doneAt[ck] = Date.now();
+    }
+    transport(
+      name,
+      args,
+      function (r) {
+        end();
+        if (typeof Sync !== 'undefined') Sync.noteOnline(true);
+        if (!r || !r.ok) {
+          if (r && (r.code === 'SESSION_EXPIRED' || r.code === 'NO_SESSION')) sessionEnded(r.error);
+          return; // (any other refusal: what was shown stays; the next opening asks again)
+        }
+        const same = JSON.stringify(r.data) === JSON.stringify(shown);
+        self.write(ck, r.data, self.lastWrite() > started ? started : undefined);
+        if (same || !S.refresh || !S.me) return;
+        if (document.querySelector('.overlay') || document.querySelector('input:focus,textarea:focus,select:focus')) return; // never interrupt typing; the next opening shows it
+        S.refresh();
+      },
+      function () {
+        end(); // no signal: the saved window stays, nothing to say
+      }
+    );
+  },
   /** Calls that wait in the outbox when there is no signal (see JsSync.html). */
   QUEUED: ['api_savePluck', 'api_saveSprayEvent', 'api_saveDroneSheet', 'api_saveManualSheet'],
   MAX_KEYS: 500,
@@ -13868,9 +13935,9 @@ const Offline = {
       });
     });
   },
-  write: function (k, data) {
+  write: function (k, data, at) {
     const self = this,
-      rec = { k: k, at: new Date().toISOString(), data: data };
+      rec = { k: k, at: at || new Date().toISOString(), data: data }; // (at: given when the answer was asked for before a change from this phone, so it counts as older than that change)
     self.index()[k] = rec.at;
     self._saveIdx();
     self._prune();
